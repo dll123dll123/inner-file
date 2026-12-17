@@ -1,0 +1,96 @@
+name: Render PDFs to page images
+
+on:
+  workflow_dispatch:
+    inputs:
+      pdf_path:
+        description: "PDF path relative to repository root (leave blank to render all PDFs)"
+        required: false
+        type: string
+  push:
+    paths:
+      - ".github/workflows/render-pdf.yml"
+      - "**.pdf"
+      - "**/*.pdf"
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PDF rendering dependencies
+        run: python -m pip install --upgrade pymupdf pillow
+
+      - name: Render PDF pages
+        env:
+          PDF_PATH: ${{ inputs.pdf_path }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import fitz
+          from PIL import Image, ImageOps, ImageDraw
+          
+          root = Path(".")
+          requested = os.environ.get("PDF_PATH", "").strip()
+          if requested:
+              pdfs = [root / requested]
+              if not pdfs[0].is_file() or pdfs[0].suffix.lower() != ".pdf":
+                  raise SystemExit(f"PDF not found: {requested}")
+          else:
+              pdfs = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() == ".pdf" and ".git" not in p.parts)
+          
+          if not pdfs:
+              raise SystemExit("No PDF files found.")
+          
+          output_root = Path("rendered-pdfs")
+          output_root.mkdir(exist_ok=True)
+          manifest = []
+          
+          for pdf_path in pdfs:
+              target = output_root / pdf_path.stem
+              target.mkdir(parents=True, exist_ok=True)
+              doc = fitz.open(pdf_path)
+              thumbs = []
+              for index, page in enumerate(doc):
+                  pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+                  image_path = target / f"page-{index + 1:03d}.png"
+                  pix.save(image_path)
+                  thumb = Image.open(image_path).convert("RGB")
+                  thumb.thumbnail((360, 510))
+                  canvas = Image.new("RGB", (380, 550), "white")
+                  canvas.paste(thumb, ((380 - thumb.width) // 2, 12))
+                  ImageDraw.Draw(canvas).text((12, 525), f"Page {index + 1}", fill="black")
+                  thumbs.append(canvas)
+                  manifest.append({"pdf": str(pdf_path), "page": index + 1, "image": str(image_path)})
+              
+              cols = 3
+              rows = (len(thumbs) + cols - 1) // cols
+              sheet = Image.new("RGB", (cols * 380, rows * 550), "#e8e8e8")
+              for i, thumb in enumerate(thumbs):
+                  sheet.paste(thumb, ((i % cols) * 380, (i // cols) * 550))
+              sheet.save(target / "contact-sheet.jpg", quality=88)
+              doc.close()
+              print(f"Rendered {pdf_path}: {len(thumbs)} pages")
+          
+          import json
+          (output_root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+          PY
+
+      - name: Upload rendered pages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-page-renders
+          path: rendered-pdfs/
+          retention-days: 7
+          if-no-files-found: error
